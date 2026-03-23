@@ -57,7 +57,12 @@ Old `backends/`, `models/`, `optimizers/`, `tests/` directories are deleted afte
 Thin dispatcher that detects the platform and delegates:
 
 ```python
+import os
+
 def detect_platform():
+    override = os.environ.get("AUTORESEARCH_BACKEND")
+    if override:
+        return override.lower()
     try:
         import torch
         if torch.cuda.is_available():
@@ -84,27 +89,35 @@ main()
 
 Contains everything both backends must agree on:
 
+- **Fixed constants** (moved from prepare.py): `MAX_SEQ_LEN`, `TIME_BUDGET`, `EVAL_TOKENS`. These drive model config, training loop termination, and eval. prepare.py imports them from here.
 - **`GPTConfig` dataclass**: sequence_len, vocab_size, n_layer, n_head, n_kv_head, n_embd, window_pattern.
-- **`build_model_config(depth, vocab_size)`**: Computes model dimensions from depth and aspect ratio.
-- **Hyperparameter defaults**: ASPECT_RATIO, HEAD_DIM, TOTAL_BATCH_SIZE, learning rates, WARMUP_RATIO, WARMDOWN_RATIO, etc.
-- **Schedule functions**: `get_lr_multiplier(progress)`, `get_muon_momentum(step)`, `get_weight_decay(progress, base_wd)`.
-
-Each backend's `training_loop.py` imports these and may override defaults (e.g., MLX uses smaller TOTAL_BATCH_SIZE and DEPTH).
+- **`build_model_config(depth, vocab_size)`**: Computes model dimensions from depth and aspect ratio. Takes vocab_size as explicit parameter (loaded from tokenizer at runtime by each training loop).
+- **Hyperparameter defaults**: ASPECT_RATIO, HEAD_DIM, TOTAL_BATCH_SIZE, learning rates, WARMUP_RATIO, WARMDOWN_RATIO, etc. Per-backend overrides (e.g., MLX uses smaller TOTAL_BATCH_SIZE, DEPTH, DEVICE_BATCH_SIZE) live in each `training_loop.py`.
+- **Schedule functions**: `get_lr_multiplier(progress)`, `get_muon_momentum(step)`, `get_weight_decay(progress, base_wd)`. Note: `get_weight_decay` takes `base_wd` explicitly (pure function, no closure over globals).
 
 ### `prepare.py` — Backend-Aware Data and Eval
+
+**Critical: no unconditional framework imports.** The current prepare.py has `import torch` at the top level, which would fail on MLX-only machines. All framework imports (torch, mlx) must be lazy — either inside the backend implementations or inside functions guarded by the backend parameter. The top-level prepare.py imports only stdlib + pure-Python packages (os, math, pickle, requests, pyarrow, rustbpe, tiktoken).
 
 The existing prepare.py gains a backend parameter on two key functions:
 
 **`make_dataloader(tokenizer, B, T, split, backend, buffer_size=1000)`**
 
-The document packing logic (BOS-aligned best-fit) stays unchanged. The backend handles tensor creation:
+The document packing logic (BOS-aligned best-fit) stays unchanged. The backend handles tensor lifecycle via two methods:
 
 ```python
-# Backend protocol for data:
-backend.create_batch_tensors(row_buffer, B, T) -> (inputs, targets)
+# Called once at dataloader init — creates persistent, reusable buffers.
+# For CUDA: pre-allocates pin_memory CPU buffer + device GPU buffer.
+# For MLX: can return None (no pre-allocation needed).
+buffers = backend.create_dataloader_buffers(B, T)
+
+# Called per batch — fills buffers from packed row data, returns (inputs, targets).
+# For CUDA: copies into pinned CPU buffer, async-copies to GPU, returns GPU views.
+# For MLX: creates mx.array directly from row data, ignores buffers.
+inputs, targets = backend.fill_batch(buffers, row_buffer, B, T)
 ```
 
-For CUDA, this uses pin_memory + async GPU copy. For MLX, this creates `mx.array` directly.
+This two-phase approach preserves CUDA's pre-allocated pin_memory + async copy performance while allowing MLX to use its simpler allocation model.
 
 **`evaluate_bpb(model, tokenizer, batch_size, backend)`**
 
@@ -114,6 +127,8 @@ The BPB math stays identical. The backend provides:
 backend.load_token_bytes() -> tensor  # framework-native tensor
 ```
 
+The token_bytes file path is derived from the shared `TOKENIZER_DIR` constant (already in prepare.py). Each backend knows how to load it: CUDA uses `torch.load`, MLX uses `numpy.load` + `mx.array`.
+
 The evaluation loop calls `model(x, y, reduction='none')` which both backends' models implement.
 
 Data download, tokenizer training, and the `Tokenizer` class remain framework-agnostic (no changes needed).
@@ -122,9 +137,10 @@ Data download, tokenizer training, and the `Tokenizer` class remain framework-ag
 
 Each backend exposes:
 
-| Method | Purpose |
+| Method / Property | Purpose |
 |---|---|
-| `create_batch_tensors(row_buffer, B, T)` | Create (inputs, targets) tensors from packed rows |
+| `create_dataloader_buffers(B, T)` | One-time allocation of persistent batch buffers (or None) |
+| `fill_batch(buffers, row_buffer, B, T)` | Fill buffers from packed rows, return (inputs, targets) |
 | `load_token_bytes()` | Load token byte-length tensor for BPB eval |
 | `synchronize()` | Wait for async operations (CUDA sync / no-op for MLX) |
 | `get_peak_memory_mb()` | Peak memory usage |
@@ -132,6 +148,8 @@ Each backend exposes:
 | `get_peak_flops()` | Theoretical peak FLOPs (for MFU calculation) |
 | `get_autocast_context()` | Mixed precision context (autocast / nullcontext) |
 | `get_attention_fn()` | Attention implementation (FA3 / None) |
+
+Properties like `device`, `dtype`, and `use_compile` are backend-internal. Each `training_loop.py` accesses them from its own backend directly — they are not part of the cross-backend protocol because MLX has no `torch.device` equivalent and does not use `torch.compile`.
 
 CUDA and CPU backends are consolidated into `experiment/cuda/backend.py`. MLX backend lives in `experiment/mlx/backend.py`.
 
@@ -157,9 +175,13 @@ CUDA and CPU backends are consolidated into `experiment/cuda/backend.py`. MLX ba
 
 ### Tests
 
-Tests migrate from top-level `tests/` into `experiment/cuda/tests/`. The existing test_model.py, test_optimizer.py, test_backend.py, test_integration.py, and conftest.py move there with import paths updated.
+Tests migrate from top-level `tests/` into `experiment/cuda/tests/`. The existing test_model.py, test_optimizer.py, test_integration.py, and conftest.py move there with import paths updated. test_backend.py needs updating — the current version has stale skip markers and tests an older API; update to test the actual backend protocol.
 
-MLX tests start with `test_integration.py` covering basic forward pass and training step.
+MLX tests include:
+- `test_model.py` — verifies MLX model conforms to GPTConfig semantics (output shapes, softcap behavior, value embeddings).
+- `test_integration.py` — end-to-end forward pass and training step.
+
+This ensures the MLX model actually conforms to the shared config contract, not just that it runs.
 
 ## What Stays Identical vs. Diverges
 
@@ -173,15 +195,24 @@ MLX tests start with `test_integration.py` covering basic forward pass and train
 | BPB evaluation math | Tensor creation and memory management |
 | Tokenizer | torch.compile / backend-specific tuning |
 
+## Platform Detection
+
+`train.py`'s `detect_platform()` checks CUDA first, then MLX, then falls back to CPU. Priority: CUDA > MLX > CPU. An `AUTORESEARCH_BACKEND` environment variable override is supported for machines with both frameworks installed (e.g., `AUTORESEARCH_BACKEND=mlx`).
+
 ## Migration Path
 
-1. Create new directory structure.
-2. Move existing code into `experiment/cuda/` with updated imports.
-3. Port MLX code from trevin-creator fork into `experiment/mlx/`.
-4. Refactor `prepare.py` to accept backend parameter.
-5. Extract shared config into `experiment/config.py`.
+Order matters — each step must leave the codebase functional.
+
+1. Create new directory structure (`experiment/`, `experiment/cuda/`, `experiment/mlx/`, test dirs).
+2. Extract shared config into `experiment/config.py` (GPTConfig, constants, schedules). prepare.py imports constants from here.
+3. Move existing CUDA code into `experiment/cuda/` with updated imports (model.py, optimizer.py, backend.py).
+4. Extract CUDA training loop from current `train.py` into `experiment/cuda/training_loop.py`.
+5. Refactor `prepare.py`: remove unconditional `import torch`, add backend parameter to `make_dataloader` and `evaluate_bpb`.
 6. Create thin `train.py` dispatcher.
-7. Update tests with new import paths.
-8. Delete old `backends/`, `models/`, `optimizers/`, `tests/` directories.
-9. Verify all CUDA tests pass.
-10. Verify MLX integration test passes (requires Apple Silicon).
+7. Move tests into `experiment/cuda/tests/` with updated imports and fix stale test_backend.py.
+8. Verify all CUDA tests pass.
+9. Port MLX code from trevin-creator fork into `experiment/mlx/` (model.py, optimizer.py, backend.py, training_loop.py).
+10. Write MLX tests (test_model.py, test_integration.py).
+11. Delete old `backends/`, `models/`, `optimizers/`, `tests/` directories.
+12. Verify MLX integration test passes (requires Apple Silicon).
+13. Update `program.md` to reflect single-directory agent constraint.
