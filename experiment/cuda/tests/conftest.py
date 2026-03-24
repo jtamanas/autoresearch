@@ -26,13 +26,14 @@ if PROJECT_ROOT not in sys.path:
 from experiment.cuda.model import (
     GPT, norm, has_ve, apply_rotary_emb,
     CausalSelfAttention, MLP, Block,
+    AttnRes, ACTLoop,
 )
 from experiment.cuda.optimizer import (
     MuonAdamW, adamw_step_fused, muon_step_fused, polar_express_coeffs,
 )
 from experiment.config import (
     GPTConfig,
-    get_lr_multiplier, get_muon_momentum, get_weight_decay,
+    get_lr_multiplier, get_muon_momentum, get_weight_decay, get_tau,
     MAX_SEQ_LEN, TIME_BUDGET, EVAL_TOKENS,
 )
 
@@ -62,6 +63,9 @@ def _make_train_mod():
     mod.MLP = MLP
     mod.Block = Block
     mod.GPT = GPT
+    mod.AttnRes = AttnRes
+    mod.ACTLoop = ACTLoop
+    mod.get_tau = get_tau
     mod.polar_express_coeffs = polar_express_coeffs
     mod.MuonAdamW = MuonAdamW
     mod.adamw_step_fused = adamw_step_fused
@@ -85,15 +89,16 @@ def train_mod():
 
 @pytest.fixture
 def tiny_config(train_mod):
-    """A minimal GPTConfig for fast testing."""
+    """A minimal ACT GPTConfig for fast testing."""
     return train_mod.GPTConfig(
         sequence_len=64,
         vocab_size=256,
-        n_layer=2,
+        n_layer=1,
         n_head=2,
         n_kv_head=2,
         n_embd=64,
-        window_pattern="SL",
+        max_steps=4,
+        tau_max=0.01,
     )
 
 
@@ -116,15 +121,16 @@ def tiny_model_bf16(train_mod, tiny_config):
 
 @pytest.fixture
 def small_config(train_mod):
-    """A slightly larger config for more thorough testing."""
+    """A slightly larger ACT config for testing."""
     return train_mod.GPTConfig(
         sequence_len=64,
         vocab_size=256,
-        n_layer=2,
+        n_layer=1,
         n_head=4,
         n_kv_head=4,
         n_embd=64,
-        window_pattern="SL",
+        max_steps=4,
+        tau_max=0.01,
     )
 
 

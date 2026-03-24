@@ -5,6 +5,23 @@ Usage: uv run train.py
 
 import os
 
+
+def load_dotenv():
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if not os.environ.get(key.strip()):
+                os.environ[key.strip()] = value.strip()
+
+load_dotenv()
+
+
 def detect_platform():
     override = os.environ.get("AUTORESEARCH_BACKEND")
     if override:

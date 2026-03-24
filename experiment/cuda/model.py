@@ -113,27 +113,76 @@ class Block(nn.Module):
         return x
 
 
+class AttnRes(nn.Module):
+    """Selective depth-wise attention over computational history."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.W_q = nn.Linear(config.n_embd, config.n_embd, bias=False)
+
+    def forward(self, h_prev, state_history):
+        q = self.W_q(h_prev)                           # [B, T, D]
+        keys = torch.stack(state_history)               # [K, B, T, D]
+        normed_keys = F.rms_norm(keys, (keys.size(-1),))
+        scores = (q * normed_keys).sum(dim=-1)          # [K, B, T]
+        alpha = F.softmax(scores, dim=0)                # [K, B, T]
+        x_k = (alpha.unsqueeze(-1) * keys).sum(dim=0)   # [B, T, D]
+        return x_k
+
+
+class ACTLoop(nn.Module):
+    """Adaptive Computation Time loop with AttnRes and shared Block."""
+
+    def __init__(self, config, attn_fn=None):
+        super().__init__()
+        self.max_steps = config.max_steps
+        self.attn_res = AttnRes(config)
+        self.block = Block(config, layer_idx=0, attn_fn=attn_fn)
+        self.W_halt = nn.Linear(config.n_embd, 1, bias=True)
+
+    def forward(self, h_0, idx, cos_sin, window_size):
+        B, T, D = h_0.shape
+        cumulative_halt = torch.zeros(B, T, 1, device=h_0.device, dtype=h_0.dtype)
+        ponder_cost = torch.zeros(B, T, 1, device=h_0.device, dtype=h_0.dtype)
+        H_final = torch.zeros_like(h_0)
+        state_history = [h_0]
+
+        for k in range(1, self.max_steps + 1):
+            x_k = self.attn_res(state_history[-1], state_history)
+            h_k = self.block(x_k, ve=None, cos_sin=cos_sin, window_size=window_size)
+            state_history.append(h_k)
+
+            raw_p_k = torch.sigmoid(self.W_halt(h_k))  # [B, T, 1]
+
+            if k == self.max_steps:
+                p_k = 1.0 - cumulative_halt
+            else:
+                p_k = torch.minimum(raw_p_k, 1.0 - cumulative_halt)
+
+            cumulative_halt = cumulative_halt + p_k
+            ponder_cost = ponder_cost + p_k * k
+            H_final = H_final + p_k * h_k
+
+            if not self.training and (cumulative_halt >= 1.0).all():
+                break
+
+        expected_steps = ponder_cost.mean()
+        ponder_cost_scalar = ponder_cost.mean()
+        return H_final, ponder_cost_scalar, expected_steps
+
+
 class GPT(nn.Module):
     def __init__(self, config: GPTConfig, attn_fn: Optional[Callable] = None):
         super().__init__()
         self.config = config
         self.attn_fn = attn_fn
-        self.window_sizes = self._compute_window_sizes(config)
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, i, attn_fn=attn_fn) for i in range(config.n_layer)]),
         })
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
-        self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
-        self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
-        # Value embeddings
-        head_dim = config.n_embd // config.n_head
-        kv_dim = config.n_kv_head * head_dim
-        self.value_embeds = nn.ModuleDict({
-            str(i): nn.Embedding(config.vocab_size, kv_dim)
-            for i in range(config.n_layer) if has_ve(i, config.n_layer)
-        })
+        self.act_loop = ACTLoop(config, attn_fn=attn_fn)
         # Rotary embeddings
+        head_dim = config.n_embd // config.n_head
         self.rotary_seq_len = config.sequence_len * 10
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False)
@@ -144,34 +193,30 @@ class GPT(nn.Module):
         # Embedding and unembedding
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
-        # Transformer blocks
+        # Block weights (single shared block inside ACTLoop)
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5
-        for block in self.transformer.h:
-            torch.nn.init.uniform_(block.attn.c_q.weight, -s, s)
-            torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
-            torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
-            torch.nn.init.zeros_(block.attn.c_proj.weight)
-            torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
-            torch.nn.init.zeros_(block.mlp.c_proj.weight)
-        # Per-layer scalars
-        self.resid_lambdas.fill_(1.0)
-        self.x0_lambdas.fill_(0.1)
-        # Value embeddings
-        for ve in self.value_embeds.values():
-            torch.nn.init.uniform_(ve.weight, -s, s)
-        # Gate weights init to zero (sigmoid(0)=0.5, scaled by 2 -> 1.0 = neutral)
-        for block in self.transformer.h:
-            if block.attn.ve_gate is not None:
-                torch.nn.init.zeros_(block.attn.ve_gate.weight)
+        block = self.act_loop.block
+        torch.nn.init.uniform_(block.attn.c_q.weight, -s, s)
+        torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
+        torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
+        torch.nn.init.zeros_(block.attn.c_proj.weight)
+        torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
+        torch.nn.init.zeros_(block.mlp.c_proj.weight)
+        # VE gate (exists due to has_ve but never used — init to zero)
+        if block.attn.ve_gate is not None:
+            torch.nn.init.zeros_(block.attn.ve_gate.weight)
+        # AttnRes: W_q zero-init (Kimi approach)
+        torch.nn.init.zeros_(self.act_loop.attn_res.W_q.weight)
+        # W_halt: weight zero, bias -3.0
+        torch.nn.init.zeros_(self.act_loop.W_halt.weight)
+        torch.nn.init.constant_(self.act_loop.W_halt.bias, -3.0)
         # Rotary embeddings
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
         # Cast embeddings to bf16
         self.transformer.wte.to(dtype=torch.bfloat16)
-        for ve in self.value_embeds.values():
-            ve.to(dtype=torch.bfloat16)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         if device is None:
@@ -185,52 +230,25 @@ class GPT(nn.Module):
         cos, sin = cos[None, :, None, :], sin[None, :, None, :]
         return cos, sin
 
-    def _compute_window_sizes(self, config):
-        pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern)
-        long_window = config.sequence_len
-        short_window = long_window // 2
-        char_to_window = {"L": (long_window, 0), "S": (short_window, 0)}
-        window_sizes = []
-        for layer_idx in range(config.n_layer):
-            char = pattern[layer_idx % len(pattern)]
-            window_sizes.append(char_to_window[char])
-        window_sizes[-1] = (long_window, 0)
-        return window_sizes
-
     def estimate_flops(self):
         """Estimated FLOPs per token (forward + backward)."""
-        nparams = sum(p.numel() for p in self.parameters())
-        value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
-        nparams_exclude = (
-            self.transformer.wte.weight.numel()
-            + value_embeds_numel
-            + self.resid_lambdas.numel()
-            + self.x0_lambdas.numel()
-        )
+        block_params = sum(p.numel() for p in self.act_loop.block.parameters())
+        attn_res_params = sum(p.numel() for p in self.act_loop.attn_res.parameters())
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
         t = self.config.sequence_len
-        attn_flops = 0
-        for window_size in self.window_sizes:
-            window = window_size[0]
-            effective_seq = t if window < 0 else min(window, t)
-            attn_flops += 12 * h * q * effective_seq
-        return 6 * (nparams - nparams_exclude) + attn_flops
+        per_step = 6 * (block_params + attn_res_params) + 12 * h * q * t
+        return per_step * self.config.max_steps
 
     def num_scaling_params(self):
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
-        value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
-        transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
-        scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel()
-        total = wte + value_embeds + lm_head + transformer_matrices + scalars
+        act_loop_params = sum(p.numel() for p in self.act_loop.parameters())
+        total = wte + lm_head + act_loop_params
         return {
             "wte": wte,
-            "value_embeds": value_embeds,
             "lm_head": lm_head,
-            "transformer_matrices": transformer_matrices,
-            "scalars": scalars,
+            "act_loop": act_loop_params,
             "total": total,
         }
 
@@ -246,21 +264,17 @@ class GPT(nn.Module):
         from experiment.cuda.optimizer import MuonAdamW
 
         model_dim = self.config.n_embd
-        matrix_params = list(self.transformer.h.parameters())
-        value_embeds_params = list(self.value_embeds.parameters())
+        matrix_params = list(self.act_loop.block.parameters()) + list(self.act_loop.attn_res.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
-        resid_params = [self.resid_lambdas]
-        x0_params = [self.x0_lambdas]
+        halt_params = list(self.act_loop.W_halt.parameters())
+
         assert len(list(self.parameters())) == (
             len(matrix_params)
             + len(embedding_params)
             + len(lm_head_params)
-            + len(value_embeds_params)
-            + len(resid_params)
-            + len(x0_params)
+            + len(halt_params)
         )
-        # Scale LR proportional to 1/sqrt(dmodel) (tuned at 768 dim)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
         print(f"Scaling AdamW LRs by 1/sqrt({model_dim}/768) = {dmodel_lr_scale:.6f}")
         param_groups = [
@@ -268,12 +282,8 @@ class GPT(nn.Module):
                  betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind="adamw", params=embedding_params, lr=embedding_lr * dmodel_lr_scale,
                  betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale,
+            dict(kind="adamw", params=halt_params, lr=scalar_lr,
                  betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=resid_params, lr=scalar_lr * 0.01,
-                 betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=x0_params, lr=scalar_lr,
-                 betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
         ]
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
@@ -286,19 +296,19 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, reduction="mean"):
+    def forward(self, idx, targets=None, reduction="mean", progress=0.0):
         B, T = idx.size()
         assert T <= self.cos.size(1)
         cos_sin = self.cos[:, :T], self.sin[:, :T]
 
         x = self.transformer.wte(idx)
-        x = norm(x)
-        x0 = x
-        for i, block in enumerate(self.transformer.h):
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i])
-        x = norm(x)
+        h_0 = norm(x)
+        window_size = (self.config.sequence_len, 0)
+
+        H_final, ponder_cost, expected_steps = self.act_loop(h_0, idx, cos_sin, window_size)
+        self.act_loop._expected_steps = expected_steps.detach()
+
+        x = norm(H_final)
 
         softcap = 15
         logits = self.lm_head(x)
@@ -306,11 +316,14 @@ class GPT(nn.Module):
         logits = softcap * torch.tanh(logits / softcap)
 
         if targets is not None:
-            loss = F.cross_entropy(
+            task_loss = F.cross_entropy(
                 logits.view(-1, logits.size(-1)),
                 targets.view(-1),
                 ignore_index=-1,
                 reduction=reduction,
             )
-            return loss
+            from experiment.config import get_tau
+            tau = get_tau(progress, self.config.tau_max)
+            total_loss = task_loss + tau * ponder_cost
+            return total_loss
         return logits

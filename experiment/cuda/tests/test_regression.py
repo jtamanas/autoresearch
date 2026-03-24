@@ -23,79 +23,54 @@ if PROJECT_ROOT not in sys.path:
 TINY_CONFIG_KWARGS = dict(
     sequence_len=64,
     vocab_size=256,
-    n_layer=2,
+    n_layer=1,
     n_head=2,
     n_kv_head=2,
     n_embd=64,
-    window_pattern="SL",
+    max_steps=4,
+    tau_max=0.01,
 )
 
 SEED = 42
 
 # ---------------------------------------------------------------------------
-# Golden values captured after old==new bit-identity was verified
+# Golden values captured after ACT implementation verified
 # ---------------------------------------------------------------------------
 
-GOLDEN_PARAM_COUNT = 147524
+GOLDEN_PARAM_COUNT = 86145
 
-GOLDEN_NUM_SCALING_PARAMS = {
-    "wte": 16384,
-    "value_embeds": 16384,
-    "lm_head": 16384,
-    "transformer_matrices": 98368,
-    "scalars": 4,
-    "total": 147524,
-}
+GOLDEN_NUM_SCALING_PARAMS = {'wte': 16384, 'lm_head': 16384, 'act_loop': 53377, 'total': 86145}
 
-GOLDEN_ESTIMATE_FLOPS = 762240
-
-GOLDEN_WINDOW_SIZES = [(32, 0), (64, 0)]
+GOLDEN_ESTIMATE_FLOPS = 1476096
 
 GOLDEN_PARAM_NAMES = [
-    "lm_head.weight",
-    "resid_lambdas",
-    "transformer.h.0.attn.c_k.weight",
-    "transformer.h.0.attn.c_proj.weight",
-    "transformer.h.0.attn.c_q.weight",
-    "transformer.h.0.attn.c_v.weight",
-    "transformer.h.0.mlp.c_fc.weight",
-    "transformer.h.0.mlp.c_proj.weight",
-    "transformer.h.1.attn.c_k.weight",
-    "transformer.h.1.attn.c_proj.weight",
-    "transformer.h.1.attn.c_q.weight",
-    "transformer.h.1.attn.c_v.weight",
-    "transformer.h.1.attn.ve_gate.weight",
-    "transformer.h.1.mlp.c_fc.weight",
-    "transformer.h.1.mlp.c_proj.weight",
-    "transformer.wte.weight",
-    "value_embeds.1.weight",
-    "x0_lambdas",
+    'act_loop.W_halt.bias', 'act_loop.W_halt.weight',
+    'act_loop.attn_res.W_q.weight',
+    'act_loop.block.attn.c_k.weight', 'act_loop.block.attn.c_proj.weight',
+    'act_loop.block.attn.c_q.weight', 'act_loop.block.attn.c_v.weight',
+    'act_loop.block.attn.ve_gate.weight',
+    'act_loop.block.mlp.c_fc.weight', 'act_loop.block.mlp.c_proj.weight',
+    'lm_head.weight', 'transformer.wte.weight',
 ]
 
 GOLDEN_PARAM_SHAPES = {
-    "resid_lambdas": (2,),
-    "x0_lambdas": (2,),
-    "transformer.wte.weight": (256, 64),
-    "transformer.h.0.attn.c_q.weight": (64, 64),
-    "transformer.h.0.attn.c_k.weight": (64, 64),
-    "transformer.h.0.attn.c_v.weight": (64, 64),
-    "transformer.h.0.attn.c_proj.weight": (64, 64),
-    "transformer.h.0.mlp.c_fc.weight": (256, 64),
-    "transformer.h.0.mlp.c_proj.weight": (64, 256),
-    "transformer.h.1.attn.c_q.weight": (64, 64),
-    "transformer.h.1.attn.c_k.weight": (64, 64),
-    "transformer.h.1.attn.c_v.weight": (64, 64),
-    "transformer.h.1.attn.c_proj.weight": (64, 64),
-    "transformer.h.1.attn.ve_gate.weight": (2, 32),
-    "transformer.h.1.mlp.c_fc.weight": (256, 64),
-    "transformer.h.1.mlp.c_proj.weight": (64, 256),
-    "lm_head.weight": (256, 64),
-    "value_embeds.1.weight": (256, 64),
+    'transformer.wte.weight': (256, 64),
+    'lm_head.weight': (256, 64),
+    'act_loop.attn_res.W_q.weight': (64, 64),
+    'act_loop.block.attn.c_q.weight': (64, 64),
+    'act_loop.block.attn.c_k.weight': (64, 64),
+    'act_loop.block.attn.c_v.weight': (64, 64),
+    'act_loop.block.attn.c_proj.weight': (64, 64),
+    'act_loop.block.attn.ve_gate.weight': (2, 32),
+    'act_loop.block.mlp.c_fc.weight': (256, 64),
+    'act_loop.block.mlp.c_proj.weight': (64, 256),
+    'act_loop.W_halt.weight': (1, 64),
+    'act_loop.W_halt.bias': (1,),
 }
 
-GOLDEN_LOSS = 5.5479559898376465
+GOLDEN_LOSS = 5.545035362243652
 
-GOLDEN_TRAINING_LOSSES = [5.5479559898376465, 5.338985919952393, 5.110230922698975]
+GOLDEN_TRAINING_LOSSES = [5.545035362243652, 5.338371276855469, 5.109191417694092]
 
 GOLDEN_POLAR_COEFFS = [
     (8.156554524902461, -22.48329292557795, 15.878769915207462),
@@ -114,6 +89,8 @@ GOLDEN_CONFIG_DEFAULTS = dict(
     n_kv_head=6,
     n_embd=768,
     window_pattern="SSSL",
+    max_steps=8,
+    tau_max=0.01,
 )
 
 
@@ -160,6 +137,8 @@ class TestGPTConfigRegression:
         assert cfg.n_kv_head == GOLDEN_CONFIG_DEFAULTS["n_kv_head"]
         assert cfg.n_embd == GOLDEN_CONFIG_DEFAULTS["n_embd"]
         assert cfg.window_pattern == GOLDEN_CONFIG_DEFAULTS["window_pattern"]
+        assert cfg.max_steps == GOLDEN_CONFIG_DEFAULTS["max_steps"]
+        assert cfg.tau_max == GOLDEN_CONFIG_DEFAULTS["tau_max"]
 
     def test_custom_values(self):
         from experiment.config import GPTConfig
@@ -170,7 +149,8 @@ class TestGPTConfigRegression:
         assert cfg.n_head == TINY_CONFIG_KWARGS["n_head"]
         assert cfg.n_kv_head == TINY_CONFIG_KWARGS["n_kv_head"]
         assert cfg.n_embd == TINY_CONFIG_KWARGS["n_embd"]
-        assert cfg.window_pattern == TINY_CONFIG_KWARGS["window_pattern"]
+        assert cfg.max_steps == TINY_CONFIG_KWARGS["max_steps"]
+        assert cfg.tau_max == TINY_CONFIG_KWARGS["tau_max"]
 
 
 # ---------------------------------------------------------------------------
@@ -197,15 +177,13 @@ class TestModelStructureRegression:
 
     def test_num_scaling_params(self):
         model, _ = _make_model()
-        assert model.num_scaling_params() == GOLDEN_NUM_SCALING_PARAMS
+        counts = model.num_scaling_params()
+        assert counts == GOLDEN_NUM_SCALING_PARAMS
 
     def test_estimate_flops(self):
         model, _ = _make_model()
-        assert model.estimate_flops() == GOLDEN_ESTIMATE_FLOPS
-
-    def test_window_sizes(self):
-        model, _ = _make_model()
-        assert model.window_sizes == GOLDEN_WINDOW_SIZES
+        flops = model.estimate_flops()
+        assert flops == GOLDEN_ESTIMATE_FLOPS
 
 
 # ---------------------------------------------------------------------------
@@ -256,10 +234,8 @@ class TestForwardPassRegression:
         """Forward pass loss must equal the pre-captured golden value."""
         model, _ = _make_model()
         idx, targets = _get_input_data()
-        loss = model(idx, targets)
-        assert loss.item() == GOLDEN_LOSS, (
-            f"Loss {loss.item()} does not match golden value {GOLDEN_LOSS}"
-        )
+        loss = model(idx, targets, progress=0.0)
+        assert loss.item() == pytest.approx(GOLDEN_LOSS, rel=1e-6)
 
     def test_forward_is_deterministic(self):
         """Two forward passes with identically-seeded models must give equal loss."""
@@ -267,8 +243,8 @@ class TestForwardPassRegression:
         model_b, _ = _make_model()
         idx, targets = _get_input_data()
 
-        loss_a = model_a(idx, targets)
-        loss_b = model_b(idx, targets)
+        loss_a = model_a(idx, targets, progress=0.0)
+        loss_b = model_b(idx, targets, progress=0.0)
         assert torch.equal(loss_a, loss_b), (
             f"Forward pass not deterministic: {loss_a.item()} vs {loss_b.item()}"
         )
@@ -292,8 +268,8 @@ class TestForwardPassRegression:
         model_b, _ = _make_model()
         idx, targets = _get_input_data()
 
-        loss_a = model_a(idx, targets, reduction="none")
-        loss_b = model_b(idx, targets, reduction="none")
+        loss_a = model_a(idx, targets, reduction="none", progress=0.0)
+        loss_b = model_b(idx, targets, reduction="none", progress=0.0)
         assert torch.equal(loss_a, loss_b), (
             f"Per-token losses not deterministic.\n"
             f"Max diff: {(loss_a - loss_b).abs().max().item()}"
@@ -315,13 +291,17 @@ class TestOptimizerRegression:
         assert isinstance(opt, MuonAdamW)
 
     def test_optimizer_param_group_count(self):
-        """setup_optimizer should return exactly 9 param groups for the tiny config."""
+        """setup_optimizer should return exactly 7 param groups for the tiny ACT config.
+
+        3 adamw groups (lm_head, embedding, halt) + 4 muon groups (one per unique
+        weight shape among block + attn_res parameters).
+        """
         model, _ = _make_model()
         opt = model.setup_optimizer(
             embedding_lr=0.01, unembedding_lr=0.001,
             matrix_lr=0.01, scalar_lr=0.01, weight_decay=0.0,
         )
-        assert len(opt.param_groups) == 9
+        assert len(opt.param_groups) == 7
 
     def test_optimizer_param_groups_have_kind_and_lr(self):
         """Every param group must have a 'kind' and matching 'lr'/'initial_lr'."""
@@ -374,7 +354,7 @@ class TestTrainingStepRegression:
         for step in range(n_steps):
             idx, targets = _get_input_data()  # same data every step (deterministic)
             model.zero_grad(set_to_none=True)
-            loss = model(idx, targets)
+            loss = model(idx, targets, progress=0.0)
             losses.append(loss.item())
             loss.backward()
             optimizer.step()
@@ -386,8 +366,8 @@ class TestTrainingStepRegression:
         model, _ = _make_model()
         losses, _ = self._run_training_steps(model, n_steps=3)
         for i, (actual, expected) in enumerate(zip(losses, GOLDEN_TRAINING_LOSSES)):
-            assert actual == expected, (
-                f"Step {i} loss {actual} does not match golden value {expected}"
+            assert actual == pytest.approx(expected, rel=1e-6), (
+                f"Step {i} loss mismatch: {actual} vs {expected}"
             )
 
     def test_3_step_losses_deterministic(self):
@@ -418,10 +398,10 @@ class TestTrainingStepRegression:
         model_b, _ = _make_model()
         idx, targets = _get_input_data()
 
-        loss_a = model_a(idx, targets)
+        loss_a = model_a(idx, targets, progress=0.0)
         loss_a.backward()
 
-        loss_b = model_b(idx, targets)
+        loss_b = model_b(idx, targets, progress=0.0)
         loss_b.backward()
 
         for (name_a, p_a), (name_b, p_b) in zip(

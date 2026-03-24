@@ -277,7 +277,7 @@ class TestGPT:
         B, T = 2, 16
         idx = torch.randint(0, tiny_config.vocab_size, (B, T))
         targets = torch.randint(0, tiny_config.vocab_size, (B, T))
-        loss = tiny_model(idx, targets)
+        loss = tiny_model(idx, targets, progress=0.0)
         assert loss.shape == ()
         assert loss.dtype == torch.float32
 
@@ -286,7 +286,7 @@ class TestGPT:
         B, T = 2, 16
         idx = torch.randint(0, tiny_config.vocab_size, (B, T))
         targets = torch.randint(0, tiny_config.vocab_size, (B, T))
-        loss = tiny_model(idx, targets, reduction='none')
+        loss = tiny_model(idx, targets, reduction='none', progress=0.0)
         assert loss.shape == (B * T,)
 
     def test_parameter_count_positive(self, tiny_model):
@@ -303,38 +303,15 @@ class TestGPT:
     def test_num_scaling_params(self, tiny_model):
         """num_scaling_params() should return a dict with expected keys."""
         counts = tiny_model.num_scaling_params()
-        expected_keys = {'wte', 'value_embeds', 'lm_head',
-                         'transformer_matrices', 'scalars', 'total'}
+        expected_keys = {'wte', 'lm_head', 'act_loop', 'total'}
         assert set(counts.keys()) == expected_keys
         assert counts['total'] > 0
-        assert counts['total'] == (counts['wte'] + counts['value_embeds'] +
-                                    counts['lm_head'] + counts['transformer_matrices'] +
-                                    counts['scalars'])
+        assert counts['total'] == counts['wte'] + counts['lm_head'] + counts['act_loop']
 
     def test_estimate_flops_positive(self, tiny_model):
         """estimate_flops() should return a positive number."""
         flops = tiny_model.estimate_flops()
         assert flops > 0
-
-    def test_window_sizes_computed(self, tiny_model, tiny_config):
-        """Window sizes should be computed for each layer."""
-        assert len(tiny_model.window_sizes) == tiny_config.n_layer
-        assert tiny_model.window_sizes[-1][0] == tiny_config.sequence_len
-
-    def test_window_pattern_sl(self, train_mod):
-        """SL pattern should alternate short and long windows."""
-        config = train_mod.GPTConfig(
-            sequence_len=128, vocab_size=256,
-            n_layer=4, n_head=2, n_kv_head=2, n_embd=64,
-            window_pattern="SL",
-        )
-        model = train_mod.GPT(config)
-        short = config.sequence_len // 2
-        long = config.sequence_len
-        assert model.window_sizes[0][0] == short
-        assert model.window_sizes[1][0] == long
-        assert model.window_sizes[2][0] == short
-        assert model.window_sizes[3][0] == long  # last layer forced to L
 
     def test_rotary_embeddings_shape(self, tiny_model, tiny_config):
         """Rotary embeddings should have correct shape."""
@@ -342,14 +319,6 @@ class TestGPT:
         expected_len = tiny_config.sequence_len * 10
         assert tiny_model.cos.shape == (1, expected_len, 1, head_dim // 2)
         assert tiny_model.sin.shape == (1, expected_len, 1, head_dim // 2)
-
-    def test_value_embeds_count(self, tiny_model, train_mod, tiny_config):
-        """Value embeddings should exist for layers where has_ve is True."""
-        expected_count = sum(
-            1 for i in range(tiny_config.n_layer)
-            if train_mod.has_ve(i, tiny_config.n_layer)
-        )
-        assert len(tiny_model.value_embeds) == expected_count
 
     def test_softcap_applied(self, tiny_model, tiny_config):
         """Logits should be softcapped to [-15, 15]."""
@@ -366,41 +335,20 @@ class TestGPT:
         logits = tiny_model(idx)
         assert logits.dtype == torch.float32
 
-    def test_resid_and_x0_lambdas(self, tiny_model, tiny_config):
-        """Model should have resid_lambdas and x0_lambdas parameters."""
-        assert tiny_model.resid_lambdas.shape == (tiny_config.n_layer,)
-        assert tiny_model.x0_lambdas.shape == (tiny_config.n_layer,)
-
-    def test_init_weights_sets_x0_lambdas(self, tiny_model):
-        """After init_weights, x0_lambdas should be 0.1."""
-        assert torch.allclose(
-            tiny_model.x0_lambdas.float(),
-            torch.full_like(tiny_model.x0_lambdas.float(), 0.1),
-            atol=1e-6
-        )
-
-    def test_init_weights_sets_resid_lambdas(self, tiny_model):
-        """After init_weights, resid_lambdas should be 1.0."""
-        assert torch.allclose(
-            tiny_model.resid_lambdas.float(),
-            torch.ones_like(tiny_model.resid_lambdas.float()),
-            atol=1e-6
-        )
-
     def test_init_weights_zeros_projections(self, train_mod, tiny_config):
-        """init_weights should zero out c_proj weights."""
+        """init_weights should zero out c_proj weights in the shared block."""
         model = train_mod.GPT(tiny_config)
         model.init_weights()
         model.float()
-        for block in model.transformer.h:
-            assert torch.allclose(
-                block.attn.c_proj.weight,
-                torch.zeros_like(block.attn.c_proj.weight)
-            )
-            assert torch.allclose(
-                block.mlp.c_proj.weight,
-                torch.zeros_like(block.mlp.c_proj.weight)
-            )
+        block = model.act_loop.block
+        assert torch.allclose(
+            block.attn.c_proj.weight,
+            torch.zeros_like(block.attn.c_proj.weight)
+        )
+        assert torch.allclose(
+            block.mlp.c_proj.weight,
+            torch.zeros_like(block.mlp.c_proj.weight)
+        )
 
     def test_sequence_length_boundary(self, tiny_model, tiny_config):
         """Model should handle max sequence length."""

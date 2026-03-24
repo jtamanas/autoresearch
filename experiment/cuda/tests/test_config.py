@@ -123,6 +123,16 @@ class TestGPTConfigDefaults:
         cfg = GPTConfig()
         assert cfg.window_pattern == "SSSL"
 
+    def test_default_max_steps(self):
+        from experiment.config import GPTConfig
+        cfg = GPTConfig()
+        assert cfg.max_steps == 8
+
+    def test_default_tau_max(self):
+        from experiment.config import GPTConfig
+        cfg = GPTConfig()
+        assert cfg.tau_max == 0.01
+
     def test_is_dataclass(self):
         from dataclasses import fields
         from experiment.config import GPTConfig
@@ -152,12 +162,12 @@ class TestGPTConfigDefaults:
         assert cfg.n_embd == 256
         assert cfg.window_pattern == "SL"
 
-    def test_field_count_exactly_seven(self):
-        """GPTConfig should have exactly 7 fields (no extras that break compatibility)."""
+    def test_field_count_exactly_nine(self):
+        """GPTConfig should have exactly 9 fields."""
         from dataclasses import fields
         from experiment.config import GPTConfig
         f = fields(GPTConfig)
-        assert len(f) == 7, f"Expected 7 fields, got {len(f)}: {[fi.name for fi in f]}"
+        assert len(f) == 9, f"Expected 9 fields, got {len(f)}: {[fi.name for fi in f]}"
 
 
 # ---------------------------------------------------------------------------
@@ -168,16 +178,17 @@ class TestBuildModelConfig:
     """build_model_config should compute correct GPTConfig from depth."""
 
     def test_signature_accepts_explicit_params(self):
-        """build_model_config must accept explicit vocab_size, aspect_ratio, head_dim, window_pattern."""
+        """build_model_config must accept explicit vocab_size, max_steps, tau_max, aspect_ratio, head_dim."""
         from experiment.config import build_model_config
         import inspect
         sig = inspect.signature(build_model_config)
         params = list(sig.parameters.keys())
         assert "depth" in params
         assert "vocab_size" in params
+        assert "max_steps" in params
+        assert "tau_max" in params
         assert "aspect_ratio" in params
         assert "head_dim" in params
-        assert "window_pattern" in params
 
     def test_depth_8_model_dim(self):
         """depth=8, aspect_ratio=64, head_dim=128 -> model_dim=512."""
@@ -198,10 +209,10 @@ class TestBuildModelConfig:
         assert cfg.n_kv_head == cfg.n_head
 
     def test_depth_8_n_layer(self):
-        """n_layer should equal depth."""
+        """n_layer should always be 1 (single shared block)."""
         from experiment.config import build_model_config
         cfg = build_model_config(depth=8, vocab_size=32768)
-        assert cfg.n_layer == 8
+        assert cfg.n_layer == 1
 
     def test_depth_8_vocab_size_passthrough(self):
         """vocab_size should be passed through to GPTConfig."""
@@ -229,23 +240,61 @@ class TestBuildModelConfig:
         cfg = build_model_config(depth=8, vocab_size=32768)
         assert isinstance(cfg, GPTConfig)
 
-    def test_default_window_pattern_sssl(self):
-        """Default window_pattern should be SSSL."""
-        from experiment.config import build_model_config
-        cfg = build_model_config(depth=8, vocab_size=32768)
-        assert cfg.window_pattern == "SSSL"
-
-    def test_custom_window_pattern(self):
-        """Custom window_pattern should be passed through."""
-        from experiment.config import build_model_config
-        cfg = build_model_config(depth=8, vocab_size=32768, window_pattern="SL")
-        assert cfg.window_pattern == "SL"
-
     def test_sequence_len_is_max_seq_len(self):
         """sequence_len should default to MAX_SEQ_LEN."""
         from experiment.config import build_model_config, MAX_SEQ_LEN
         cfg = build_model_config(depth=8, vocab_size=32768)
         assert cfg.sequence_len == MAX_SEQ_LEN
+
+    def test_build_model_config_max_steps_passthrough(self):
+        from experiment.config import build_model_config
+        cfg = build_model_config(depth=8, vocab_size=32768, max_steps=12)
+        assert cfg.max_steps == 12
+
+    def test_build_model_config_tau_max_passthrough(self):
+        from experiment.config import build_model_config
+        cfg = build_model_config(depth=8, vocab_size=32768, tau_max=0.05)
+        assert cfg.tau_max == 0.05
+
+    def test_build_model_config_n_layer_always_one(self):
+        from experiment.config import build_model_config
+        cfg = build_model_config(depth=8, vocab_size=32768)
+        assert cfg.n_layer == 1
+
+
+# ---------------------------------------------------------------------------
+# get_tau
+# ---------------------------------------------------------------------------
+
+class TestGetTau:
+    """Tau warm-up schedule for ponder cost."""
+
+    def test_zero_during_warmup(self):
+        from experiment.config import get_tau
+        assert get_tau(0.0) == 0.0
+        assert get_tau(0.05) == 0.0
+        assert get_tau(0.09) == 0.0
+
+    def test_ramps_during_middle(self):
+        from experiment.config import get_tau
+        val = get_tau(0.3, tau_max=0.01)
+        expected = 0.01 * (0.3 - 0.1) / 0.4
+        assert val == pytest.approx(expected, abs=1e-10)
+
+    def test_full_after_half(self):
+        from experiment.config import get_tau
+        assert get_tau(0.5, tau_max=0.01) == pytest.approx(0.01)
+        assert get_tau(0.75, tau_max=0.01) == pytest.approx(0.01)
+        assert get_tau(1.0, tau_max=0.01) == pytest.approx(0.01)
+
+    def test_boundary_at_0_1(self):
+        from experiment.config import get_tau
+        assert get_tau(0.1, tau_max=0.01) == pytest.approx(0.0)
+
+    def test_custom_tau_max(self):
+        from experiment.config import get_tau
+        assert get_tau(0.5, tau_max=0.1) == pytest.approx(0.1)
+        assert get_tau(0.5, tau_max=0.0) == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------

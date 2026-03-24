@@ -21,7 +21,7 @@ class TestForwardBackward:
         idx = torch.randint(0, tiny_config.vocab_size, (B, T))
         targets = torch.randint(0, tiny_config.vocab_size, (B, T))
 
-        loss = tiny_model(idx, targets)
+        loss = tiny_model(idx, targets, progress=0.0)
         loss.backward()
 
         has_grad = any(p.grad is not None for p in tiny_model.parameters())
@@ -33,7 +33,7 @@ class TestForwardBackward:
         idx = torch.randint(0, tiny_config.vocab_size, (B, T))
         targets = torch.randint(0, tiny_config.vocab_size, (B, T))
 
-        loss = tiny_model(idx, targets)
+        loss = tiny_model(idx, targets, progress=0.0)
         loss.backward()
 
         for name, p in tiny_model.named_parameters():
@@ -46,7 +46,7 @@ class TestForwardBackward:
         idx = torch.randint(0, tiny_config.vocab_size, (B, T))
         targets = torch.randint(0, tiny_config.vocab_size, (B, T))
 
-        loss = tiny_model(idx, targets)
+        loss = tiny_model(idx, targets, progress=0.0)
         assert torch.isfinite(loss).item()
 
     def test_initial_loss_near_random(self, tiny_model, tiny_config):
@@ -55,7 +55,7 @@ class TestForwardBackward:
         idx = torch.randint(0, tiny_config.vocab_size, (B, T))
         targets = torch.randint(0, tiny_config.vocab_size, (B, T))
 
-        loss = tiny_model(idx, targets)
+        loss = tiny_model(idx, targets, progress=0.0)
         expected = math.log(tiny_config.vocab_size)
         # Should be within 2x of random guess (softcap may reduce it)
         assert loss.item() < expected * 2
@@ -87,7 +87,7 @@ class TestMiniTrainingLoop:
         losses = []
         for step in range(3):
             model.zero_grad(set_to_none=True)
-            loss = model(idx, targets)
+            loss = model(idx, targets, progress=0.0)
             assert torch.isfinite(loss).item(), f"Loss is not finite at step {step}"
             losses.append(loss.item())
             loss.backward()
@@ -101,11 +101,12 @@ class TestMiniTrainingLoop:
         config = train_mod.GPTConfig(
             sequence_len=32,
             vocab_size=64,
-            n_layer=2,
+            n_layer=1,
             n_head=2,
             n_kv_head=2,
             n_embd=32,
-            window_pattern="SL",
+            max_steps=4,
+            tau_max=0.01,
         )
         model = train_mod.GPT(config)
         model.init_weights()
@@ -127,7 +128,7 @@ class TestMiniTrainingLoop:
         losses = []
         for step in range(10):
             model.zero_grad(set_to_none=True)
-            loss = model(idx, targets)
+            loss = model(idx, targets, progress=0.0)
             losses.append(loss.item())
             loss.backward()
             optimizer.step()
@@ -157,7 +158,7 @@ class TestMiniTrainingLoop:
             targets = torch.randint(0, tiny_config.vocab_size, (B, T))
 
             model.zero_grad(set_to_none=True)
-            loss = model(idx, targets)
+            loss = model(idx, targets, progress=0.0)
             loss.backward()
             optimizer.step()
             return loss.item()
@@ -235,7 +236,7 @@ class TestNewImportPaths:
     def test_model_from_experiment_cuda(self):
         from experiment.cuda.model import GPT
         from experiment.config import GPTConfig
-        cfg = GPTConfig(n_layer=2, n_head=2, n_kv_head=2, n_embd=64, vocab_size=256)
+        cfg = GPTConfig(n_layer=1, n_head=2, n_kv_head=2, n_embd=64, vocab_size=256, max_steps=4, tau_max=0.01)
         model = GPT(cfg)
         model.init_weights()
         model.float()
@@ -247,7 +248,7 @@ class TestNewImportPaths:
         from experiment.cuda.model import GPT
         from experiment.cuda.optimizer import MuonAdamW
         from experiment.config import GPTConfig
-        cfg = GPTConfig(n_layer=2, n_head=2, n_kv_head=2, n_embd=64, vocab_size=256)
+        cfg = GPTConfig(n_layer=1, n_head=2, n_kv_head=2, n_embd=64, vocab_size=256, max_steps=4, tau_max=0.01)
         model = GPT(cfg)
         model.init_weights()
         model.float()

@@ -23,6 +23,8 @@ class GPTConfig:
     n_kv_head: int = 6
     n_embd: int = 768
     window_pattern: str = "SSSL"
+    max_steps: int = 8      # K — ACT unrolled steps
+    tau_max: float = 0.01   # ponder penalty target coefficient
 
 # ---------------------------------------------------------------------------
 # Hyperparameter defaults
@@ -38,7 +40,8 @@ FINAL_LR_FRAC = 0.0
 # Shared functions
 # ---------------------------------------------------------------------------
 
-def build_model_config(depth, vocab_size, aspect_ratio=ASPECT_RATIO, head_dim=HEAD_DIM, window_pattern="SSSL"):
+def build_model_config(depth, vocab_size, max_steps=8, tau_max=0.01,
+                       aspect_ratio=ASPECT_RATIO, head_dim=HEAD_DIM):
     """Compute model dimensions from depth and aspect ratio."""
     base_dim = depth * aspect_ratio
     model_dim = ((base_dim + head_dim - 1) // head_dim) * head_dim
@@ -46,11 +49,12 @@ def build_model_config(depth, vocab_size, aspect_ratio=ASPECT_RATIO, head_dim=HE
     return GPTConfig(
         sequence_len=MAX_SEQ_LEN,
         vocab_size=vocab_size,
-        n_layer=depth,
+        n_layer=1,
         n_head=num_heads,
         n_kv_head=num_heads,
         n_embd=model_dim,
-        window_pattern=window_pattern,
+        max_steps=max_steps,
+        tau_max=tau_max,
     )
 
 def get_lr_multiplier(progress, warmup_ratio=WARMUP_RATIO, warmdown_ratio=WARMDOWN_RATIO, final_lr_frac=FINAL_LR_FRAC):
@@ -71,3 +75,17 @@ def get_muon_momentum(step):
 def get_weight_decay(progress, base_wd):
     """Linearly decay weight decay to 0."""
     return base_wd * (1 - progress)
+
+def get_tau(progress, tau_max=0.01):
+    """Tau warm-up schedule for ponder cost penalty.
+
+    0.0-0.1: off (let representations form)
+    0.1-0.5: linear ramp to tau_max
+    0.5-1.0: hold at tau_max
+    """
+    if progress < 0.1:
+        return 0.0
+    elif progress < 0.5:
+        return tau_max * (progress - 0.1) / 0.4
+    else:
+        return tau_max

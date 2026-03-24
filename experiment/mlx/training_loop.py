@@ -18,6 +18,7 @@ from experiment.config import (
 from experiment.mlx.model import GPT
 from experiment.mlx.optimizer import AdamW
 from experiment.mlx.backend import MLXBackend
+from experiment.wandb_utils import wandb_init, wandb_log, wandb_finish
 from prepare import Tokenizer, make_dataloader, evaluate_bpb
 
 # ---------------------------------------------------------------------------
@@ -63,6 +64,17 @@ def main():
     model.init_weights()
     mx.eval(model.parameters())
     num_params = sum(param.size for _, param in tree_flatten(model.parameters()))
+
+    wandb_init({
+        "depth": DEPTH, "aspect_ratio": ASPECT_RATIO, "head_dim": HEAD_DIM,
+        "window_pattern": WINDOW_PATTERN,
+        "total_batch_size": TOTAL_BATCH_SIZE, "device_batch_size": DEVICE_BATCH_SIZE,
+        "embedding_lr": EMBEDDING_LR, "unembedding_lr": UNEMBEDDING_LR,
+        "matrix_lr": MATRIX_LR, "scalar_lr": SCALAR_LR,
+        "weight_decay": WEIGHT_DECAY, "adam_betas": ADAM_BETAS,
+        "warmup_ratio": WARMUP_RATIO, "warmdown_ratio": WARMDOWN_RATIO,
+        "num_params": num_params, "time_budget": TIME_BUDGET,
+    }, device_tag="mlx")
 
     tokens_per_fwdbwd = DEVICE_BATCH_SIZE * MAX_SEQ_LEN
     assert TOTAL_BATCH_SIZE % tokens_per_fwdbwd == 0
@@ -139,6 +151,16 @@ def main():
             flush=True,
         )
 
+        wandb_log({
+            "train/loss": debiased_smooth_loss,
+            "train/raw_loss": train_loss_f,
+            "train/lrm": lrm,
+            "perf/dt_ms": dt * 1000,
+            "perf/tok_per_sec": tok_per_sec,
+            "progress": progress,
+            "epoch": epoch,
+        }, step=step)
+
         if step == 0:
             gc.collect()
             gc.freeze()
@@ -169,3 +191,13 @@ def main():
     print(f"num_steps:        {step}")
     print(f"num_params_M:     {num_params / 1e6:.1f}")
     print(f"depth:            {DEPTH}")
+
+    wandb_log({
+        "final/val_bpb": val_bpb,
+        "final/training_seconds": total_training_time,
+        "final/total_seconds": t_end - t_start,
+        "final/peak_vram_mb": peak_vram_mb,
+        "final/total_tokens_M": total_tokens / 1e6,
+        "final/num_steps": step,
+    }, step=step)
+    wandb_finish()

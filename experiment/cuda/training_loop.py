@@ -17,6 +17,7 @@ from experiment.config import (
 )
 from experiment.cuda.model import GPT
 from experiment.cuda.backend import CudaBackend, CpuBackend
+from experiment.wandb_utils import wandb_init, wandb_log, wandb_finish
 from prepare import Tokenizer, make_dataloader, evaluate_bpb
 
 # ---------------------------------------------------------------------------
@@ -25,7 +26,8 @@ from prepare import Tokenizer, make_dataloader, evaluate_bpb
 
 ASPECT_RATIO = 64
 HEAD_DIM = 128
-WINDOW_PATTERN = "SSSL"
+MAX_STEPS = 8
+TAU_MAX = 0.01
 
 TOTAL_BATCH_SIZE = 2**19
 EMBEDDING_LR = 0.6
@@ -39,7 +41,7 @@ WARMDOWN_RATIO = 0.5
 FINAL_LR_FRAC = 0.0
 
 DEPTH = 8
-DEVICE_BATCH_SIZE = 128
+DEVICE_BATCH_SIZE = 32
 
 
 def main():
@@ -65,7 +67,11 @@ def main():
     vocab_size = tokenizer.get_vocab_size()
     print(f"Vocab size: {vocab_size:,}")
 
-    config = build_model_config(DEPTH, vocab_size, ASPECT_RATIO, HEAD_DIM, WINDOW_PATTERN)
+    config = build_model_config(
+        DEPTH, vocab_size,
+        max_steps=MAX_STEPS, tau_max=TAU_MAX,
+        aspect_ratio=ASPECT_RATIO, head_dim=HEAD_DIM,
+    )
     print(f"Model config: {asdict(config)}")
 
     with torch.device("meta"):
@@ -80,6 +86,17 @@ def main():
     num_params = param_counts["total"]
     num_flops_per_token = model.estimate_flops()
     print(f"Estimated FLOPs per token: {num_flops_per_token:e}")
+
+    wandb_init({
+        "depth": DEPTH, "max_steps": MAX_STEPS, "tau_max": TAU_MAX,
+        "aspect_ratio": ASPECT_RATIO, "head_dim": HEAD_DIM,
+        "total_batch_size": TOTAL_BATCH_SIZE, "device_batch_size": DEVICE_BATCH_SIZE,
+        "embedding_lr": EMBEDDING_LR, "unembedding_lr": UNEMBEDDING_LR,
+        "matrix_lr": MATRIX_LR, "scalar_lr": SCALAR_LR,
+        "weight_decay": WEIGHT_DECAY, "adam_betas": ADAM_BETAS,
+        "warmup_ratio": WARMUP_RATIO, "warmdown_ratio": WARMDOWN_RATIO,
+        "num_params": num_params, "time_budget": TIME_BUDGET,
+    }, device_tag="cuda")
 
     tokens_per_fwdbwd = DEVICE_BATCH_SIZE * MAX_SEQ_LEN
     assert TOTAL_BATCH_SIZE % tokens_per_fwdbwd == 0
@@ -112,15 +129,17 @@ def main():
     while True:
         backend.synchronize()
         t0 = time.time()
+
+        progress = min(total_training_time / TIME_BUDGET, 1.0)
+
         for micro_step in range(grad_accum_steps):
             with autocast_ctx:
-                loss = model(x, y)
+                loss = model(x, y, progress=progress)
             train_loss = loss.detach()
             loss = loss / grad_accum_steps
             loss.backward()
             x, y, epoch = next(train_loader)
 
-        progress = min(total_training_time / TIME_BUDGET, 1.0)
         lrm = get_lr_multiplier(progress, WARMUP_RATIO, WARMDOWN_RATIO, FINAL_LR_FRAC)
         muon_momentum = get_muon_momentum(step)
         muon_weight_decay = get_weight_decay(progress, WEIGHT_DECAY)
@@ -131,6 +150,10 @@ def main():
                 group["weight_decay"] = muon_weight_decay
         optimizer.step()
         model.zero_grad(set_to_none=True)
+
+        # Access expected_steps from ACTLoop (works with or without torch.compile)
+        raw_model = model._orig_mod if hasattr(model, '_orig_mod') else model
+        expected_steps_f = raw_model.act_loop._expected_steps.item()
 
         train_loss_f = train_loss.item()
         if math.isnan(train_loss_f) or train_loss_f > 100:
@@ -158,11 +181,24 @@ def main():
 
         print(
             f"\rstep {step:05d} ({pct_done:.1f}%) | loss: {debiased_smooth_loss:.6f} | "
+            f"steps: {expected_steps_f:.1f}/{MAX_STEPS} | "
             f"lrm: {lrm:.2f} | dt: {dt*1000:.0f}ms | tok/sec: {tok_per_sec:,} | "
             f"mfu: {mfu:.1f}% | epoch: {epoch} | remaining: {remaining:.0f}s    ",
             end="",
             flush=True,
         )
+
+        wandb_log({
+            "train/loss": debiased_smooth_loss,
+            "train/raw_loss": train_loss_f,
+            "train/expected_steps": expected_steps_f,
+            "train/lrm": lrm,
+            "perf/dt_ms": dt * 1000,
+            "perf/tok_per_sec": tok_per_sec,
+            "perf/mfu": mfu,
+            "progress": progress,
+            "epoch": epoch,
+        }, step=step)
 
         if step == 0:
             gc.collect()
@@ -201,3 +237,16 @@ def main():
     print(f"num_steps:        {step}")
     print(f"num_params_M:     {num_params / 1e6:.1f}")
     print(f"depth:            {DEPTH}")
+    print(f"max_steps:        {MAX_STEPS}")
+    print(f"avg_steps:        {expected_steps_f:.1f}/{MAX_STEPS}")
+
+    wandb_log({
+        "final/val_bpb": val_bpb,
+        "final/training_seconds": total_training_time,
+        "final/total_seconds": t_end - t_start,
+        "final/peak_vram_mb": peak_vram_mb,
+        "final/mfu_percent": steady_state_mfu,
+        "final/total_tokens_M": total_tokens / 1e6,
+        "final/num_steps": step,
+    }, step=step)
+    wandb_finish()

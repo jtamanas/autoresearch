@@ -94,10 +94,17 @@ def muon_step_fused(
             )
         except Exception:
             _muon_step_fused_compiled = _muon_step_fused_impl
-    _muon_step_fused_compiled(
-        stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
-        momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim,
-    )
+    try:
+        _muon_step_fused_compiled(
+            stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
+            momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim,
+        )
+    except Exception:
+        _muon_step_fused_compiled = _muon_step_fused_impl
+        _muon_step_fused_compiled(
+            stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
+            momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim,
+        )
 
 
 class MuonAdamW(torch.optim.Optimizer):
@@ -158,7 +165,7 @@ class MuonAdamW(torch.optim.Optimizer):
             )
             state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
-        stacked_grads = torch.stack([p.grad for p in params])
+        stacked_grads = torch.stack([p.grad if p.grad is not None else torch.zeros_like(p) for p in params])
         stacked_params = torch.stack(params)
         self._muon_momentum_t.fill_(group["momentum"])
         self._muon_beta2_t.fill_(group["beta2"] if group["beta2"] is not None else 0.0)
